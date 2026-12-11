@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.log
+*.out
+*.txt.bak
+.DS_Store
+mounts*.txt
+
+# generated patch copies: regenerate with tools/mk_*.py
+noss/
+page/
+local/

@@ -1,0 +1,5 @@
+# keep shell + python sources LF so the generated patches hash stably across platforms
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.md text eol=lf
