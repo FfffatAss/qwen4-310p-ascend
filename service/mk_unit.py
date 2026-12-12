@@ -37,6 +37,12 @@ MOUNTS = os.environ.get("Q4_REL_MOUNTS", P + "/mounts150rel.txt")
 MODEL = os.environ.get("Q4_REL_MODEL",
                       "/data/models/Qwen4-35B-A3B-w8a8-310p-mm")
 MAXLEN = os.environ.get("Q4_REL_MAXLEN", "73728")
+BLOCKS = os.environ.get("Q4_REL_BLOCKS", "1800")
+# Q4_REL_BLOCK_SIZE: vllm --block-size; empty = platform decides (384 tokens on
+# 310P via patch_mamba_config_310).  Bigger blocks need fewer state rows under the
+# rows=num_blocks fix, i.e. they buy back the memory chain50 spent.
+_REL_BS = os.environ.get("Q4_REL_BLOCK_SIZE", "").strip()
+BS_ARG = ("--block-size %s " % _REL_BS) if _REL_BS else ""
 LANG_ONLY = ("--language-model-only " if os.environ.get("Q4_REL_LANG_ONLY") == "1"
              else "")
 PORT = 8019
@@ -46,6 +52,10 @@ DIR = P + "/q4service"
 ENV = ["Q4_PROF_CPU_ONLY=1", "Q4_KV_GROUP_SIZE=max", "Q4_MAMBA_ROWS=auto",
        "Q4_MAMBA_SEQS=8", "Q4_STATE_POOL=real", "Q4_GDN_WY=vec16",
        "Q4_GDN_WY_LOOP=batched", "Q4_GDN_WY_HOSTMETA=1", "Q4_QSA_FP16=fuse"]
+# Q4_REL_EXTRA_ENV: space-separated VAR=value pairs appended AFTER the frozen
+# list.  docker honours the last -e for a name, so this is how a release knob
+# (notably Q4_MAMBA_ROWS) gets overridden without editing the frozen list.
+ENV += [e for e in os.environ.get("Q4_REL_EXTRA_ENV", "").split() if "=" in e]
 
 SERVE = r'''#!/bin/bash
 # FROZEN 2026-12-11. Runs inside the container, in the foreground, so systemd and
@@ -62,16 +72,19 @@ export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True HCCL_BUFFSIZE=512
 # Braces so `set +a` still runs if the sourced file's last command fails.
 [ -f %s/q4extra.env ] && { set -a; . %s/q4extra.env; set +a; }
 SERVE_ARGS=(serve %s --served-model-name Qwen4 --tensor-parallel-size 8
-  # MAXLEN 73728 = 192 x 384-token pages: the deepest VERIFIED-correct needle
-  # length is 71,114 tokens (FIA-always routing); ~86K faults and 120K+ returns
-  # token salad under BOTH routings, so the 200K requirement is NOT met. Admitting
-  # more than 73,728 would let a single request kill the engine (aicore OOB), so
-  # longer requests get a clean 400 instead.
+  # MAXLEN 262144 is admitted because the long-context cliff and the cross-request
+  # contamination were the SAME bug: the GDN recurrent-state row index is a block id
+  # from the global pool (block_table column 0), while a memory-saving patch had
+  # shrunk the per-layer state tensors to 32 rows => out-of-bounds state addressing.
+  # With state rows = num_blocks (Q4_MAMBA_ROWS=off) no id can leave the tensor, and
+  # the certified ladder passes end to end: 8,150 / 60,950 / 121,890 / 203,114 tokens.
+  # BLOCKS drops 1800 -> 1000 because those state rows are paid out of the KV budget
+  # (30 GDN layers x 139,264 real bytes/row). Requests over MAXLEN still get a clean
+  # 400 instead of killing the engine.
   # `--language-model-only` is deliberately ABSENT: this is the -mm checkpoint.
   --max-model-len %s %s--trust-remote-code
   --dtype float16 --gpu-memory-utilization 0.90 --no-enable-prefix-caching
-  --max-num-batched-tokens 2048 --num-gpu-blocks-override 1800
-  --max-num-seqs 8 --port %d)
+  --max-num-batched-tokens 2048 --num-gpu-blocks-override %s %s--max-num-seqs 8 --port %d)
 SERVE_ARGS+=(--compilation-config)
 SERVE_ARGS+=("{\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"cudagraph_capture_sizes\":[1,2,8]}")
 SERVE_ARGS+=(--additional-config)
@@ -80,7 +93,7 @@ SERVE_ARGS+=(--quantization ascend)
 SERVE_ARGS+=(--speculative-config)
 SERVE_ARGS+=("{\"method\":\"mtp\",\"num_speculative_tokens\":1}")
 exec vllm "${SERVE_ARGS[@]}" 2>&1 | tee -a %s/serve.log
-''' % (P, P, MODEL, MAXLEN, LANG_ONLY, PORT, DIR)
+''' % (P, P, MODEL, MAXLEN, LANG_ONLY, BLOCKS, BS_ARG, PORT, DIR)
 
 WAITIDLE = r'''#!/bin/bash
 # Block until every 310P3 chip reports near-idle HBM (root-safe: no sudo needed).

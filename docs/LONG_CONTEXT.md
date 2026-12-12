@@ -1,7 +1,8 @@
 # 长上下文故障：数据、已证伪、下一步
 
-**症状**：请求长度超过某个阈值后，要么引擎直接死（HTTP 500 + `EngineDeadError`），要么
-"活着但吐垃圾"（`ity((((((` 之类）。设备侧报：
+**两种不同的故障，别再混在一起看**：
+
+**A. 硬悬崖**——单条请求长度超过某个阈值后引擎直接死。设备侧报：
 
 ```
 [aicore exception] error code = 0x800000
@@ -9,14 +10,29 @@ errorStr: MTE accesses an invalid GM address or the cross-device memory access t
 RuntimeError: ACL stream synchronize failed, error code:507015
 ```
 
+**B. 跨请求污染**（12-12 新定性，比 A 更普遍）——一条长请求**成功**返回之后，
+同一引擎里**后续所有请求都吐垃圾**，包括只有 11 个 token 的 canary。
+
+```
+needle 44,714 tok  -> PASS   "The secret product code is ZEBRA-4417-KX."
+needle 44,714 tok  -> fail   "orz mand “的技巧 LOraNA Borrernet微illailen小妹 Calculate pers1…"
+canary  11 tok     -> fail   "ize mutations direction.?什么都1…"
+needle 130,000 tok -> DEAD   (aicore 507015)
+同一个 checkpoint 冷启动后，206,150 tok 的 needle 答对。
+```
+
+引擎 `/health` 始终 200、判分测试仍 16/16、HBM 平坦、`kv_cache_usage_perc` 回零。
+污染与内容无关（换 filler 换 needle 深度照样毒）、与 `max_model_len` 无关
+（131,072 一样毒）、与 MTP 无关（关掉照样复现）、与 cudagraph 无关（eager 复现）。
+
 ## 实测悬崖（8×310P3，W8A8，TP8，MTP n=1，BLOCKS=1800，KV 池 686,840 tokens）
 
-needle 测试 = 在长文里埋一个产品码，问回来（`score_q4c.py --needle-tokens N`）。
+needle = 在长文里埋一个产品码问回来（`score_q4c.py --needle-tokens N`），
 判"通过"要求**逐字符**命中，不是"提到过"。
 
 | max_model_len | 注意力路由 | 块大小 | 通过 | 故障 |
 |---|---|---|---|---|
-| 262,144 | GBSA-everywhere | 384（310P 下限） | **44,714** | 48,762 = 活着但垃圾；**≥48,768 = 崩** |
+| 262,144 | GBSA-everywhere | 384（310P 下限） | **44,714**（但毒后续） | 48,762 = 活着但垃圾；**≥48,768 = 崩** |
 | 262,144 | FIA-always | 384 | **71,114** | ~85,000–86,000 = 崩 |
 | 262,144 | FIA-always | 768 | 边界基本不变 | |
 | 262,144 | 平台默认（24K 分流） | 384 | 60,950 | 121,890 = 活着但垃圾；200,000 = 崩 |
@@ -27,39 +43,143 @@ needle 测试 = 在长文里埋一个产品码，问回来（`score_q4c.py --nee
 - 48,768 = **127 × 384 = 381 × 128**（两个单位系统都能凑出这个数，所以它当时骗了我们）。
 - 悬崖**随 `max_model_len` 移动**（73,728 → 死在 60,000；262,144 → 死在 85,000），
   但**不随 KV 池大小移动**（自适应 323,959 tokens 与固定 686,840 tokens 边界完全相同）。
-- **不单调**：121,890 活着（垃圾），200,000 崩，85,000 崩 ⇒ 不是干净的"索引越界 = 长度上限"。
+- **不单调**：121,890 活着（垃圾），200,000 崩，85,000 崩。
 
-## 已证伪的根因（都是看起来很像的）
+## 活路径（census + 分支图，12-12 定案）
 
-1. **`aclnnSearchSorted`**：win18 那次 85,000 崩溃的现场被点名为 searchsorted（310P 上它是
-   生成的 StructKernel，不是原生核）。于是把热路径 6 处 device-side 调用全部换成
-   `(sorted <= value).sum(dim=1)`（`tools/mknoss.py`，CPU 差分逐位一致，
-   含并列值 / 0 长度 / `-1` 哨兵 / int32×int64）。
-   ⇒ **重跑，悬崖一点没动，但被点名的算子换成了 `aclnnInplaceCopy`**。
-   ⇒ 教训：**"current working operator name" 只是故障被抓到时恰好在跑的核**，
-   在这个故障类别里它不能作为肇事者证据。
-2. **页单位错配**：FIA/GBSA 用 `table_width × 128`（写死 `GBSA_PAGE_SIZE=128`）当可寻址长度，
-   而块表一列是一个分配块（内含 `block_stride` 页）。把每列展开成它覆盖的 `block_stride` 页
-   （`tools/mkpage.py`，差分证明 384/512 块世界旧式必错、`block_stride==1` 时逐位恒等）。
-   ⇒ **补丁确认加载（进容器 grep 命中），悬崖仍然不动**。
-3. **HC（hyper-connection）归一化写法**、**int64 collective 的模拟实现**、**KV 池大小**、
-   **MTP 开/关**（关掉 MTP 只是把"崩"变成"垃圾"）、**块大小 384/768**、
-   **自己的 kv-cache 分组补丁**：A/B 后都**不改变边界**。
+GDN 侧真正在跑的是 `vllm_ascend/_310p/ops/fla/gdn_310.py::AscendGatedDeltaNetAttention310._forward_core`
+和 `vllm_ascend/ops/gdn_attn_builder.py::AscendGDNAttentionMetadataBuilder.build`。
+一次 44K prefill 的分支签名：
 
-## 还活着的假设
+```
+(num_prefills=1, num_decodes=0, spec_sequence_masks=None, has_initial_state=[False])  ×21 层链第一步
+(num_prefills=1, num_decodes=0, spec_sequence_masks=None, has_initial_state=[True])   ×21 个续块
+(num_prefills=0, num_decodes=0, spec_sequence_masks=<t>, has_initial_state=None)      aclgraph decode
+```
 
-- **显存耗尽 / 泄漏**：每步长 prefill 分配的东西没有完全回收，撞限后 CANN 分配器给出重叠/
-  非法地址 ⇒ 既解释"垃圾 vs 崩"的不单调，也解释为什么点名算子在变。
-  ⇒ `bench/hbm_sampler.sh` 正在采：needle 台阶之间空闲 HBM 若单调下降，就是它。
-- **每-chunk 寻址**：`--max-num-batched-tokens`（当前 2048）决定每个 prefill chunk 的行数；
-  把 chunk 变小看悬崖是否跟着动 ⇒ 能区分"全局长度相关"还是"每块偏移相关（32 位？）"。
-- **QSA 单位系统仍未钉死**：需要 `table=(rows,width)`、`states_per_page`、`ratio` 三个运行时
-  数字（`tools/mk_qsa_units_probe.py`）。注意 worker 的 `print()` 进不了日志（见 HARDWARE.md），
-  探针必须走 logger 或直接写文件。
+状态 I/O 是 aclnn 算子而不是 Python 内核：
 
-## 上线侧的临时口径
+```python
+torch.ops._C_ascend.npu_causal_conv1d_310(..., conv_states=conv_state,
+    cache_indices=non_spec_state_indices_tensor,
+    initial_state_mode=has_initial_state, run_mode=0)          # conv 状态
+initial_state = ssm_state[non_spec_state_indices_tensor].contiguous()
+initial_state.masked_fill_(~has_initial_state.view(-1,1,1,1), 0)  # ssm 状态
+```
 
-在根因修掉之前，定版把 `--max-model-len` 设成**低于**已知崩溃阈值的值，让超长请求被
-干净地 400 拒绝而不是打死引擎（`bench/certify_*.sh` 里那条 "over MAXLEN must 400" 就是
-守这个的）。注意这**只是护栏**：实测 73,728 的护栏在 60,000 仍然会死，所以真正的可用口径
-是"验证过正确的长度"（FIA-always 下 71,114，定版实测到 32,526）。
+**探针方法教训**（三个窗口才学会）：在 `torch.compile(fullgraph=True)` 覆盖的函数体里插
+Python 副作用（`open()`/`print()`）**不可靠**——同一函数 import-time 包装产生 192 行日志，
+体内插桩产生 0 行。体内 0 行时先怀疑探针机制，别判代码死。
+
+## 已证伪的根因
+
+1. **`aclnnSearchSorted`**：换掉热路径 6 处调用（CPU 差分逐位一致）⇒ 悬崖不动，点名算子变成
+   `aclnnInplaceCopy` ⇒ **"current working operator name" 只是故障被抓到时恰好在跑的核**。
+2. **页单位错配**：把块表每列展开成它覆盖的 `block_stride` 页（差分证明旧式在 384/512 块世界必错）
+   ⇒ 补丁确认加载，悬崖不动。
+3. **挂载表回归**：12-09 与 12-11 挂载表逐项 diff + 三档回退 A/B ⇒ 无差别。
+4. **显存耗尽/泄漏**：10 s 采样，needle 台阶之间 HBM 平坦（194,699→194,701 MiB）。
+5. **KV 块泄漏**：`kv_cache_usage_perc` 每轮回到 0。
+6. **KV 残留字节**：强制 `_needs_kv_cache_zeroing_310p` 为真（新块全部清零）⇒ 污染照旧，
+   代价是 prefill 250→397 s。
+7. **MTP / cudagraph / 内容 / `max_model_len`**：各自 A/B 后都不改变"第二条请求被毒"。
+8. **死代码类**：`ops/triton/fla/chunk.py` 从未被 import（import 标记证明，可靠）；
+   `GDNAttentionMetadataBuilder310::build` 与基类 `qwen_gdn_linear_attn.py::_forward_core` 零调用
+   （同样是 import 标记 + 包装，可靠）；rope / staged-write 回退路径不参与本 checkpoint。
+   ⚠ 但**早期"QSA/indexer 是死代码"的判断已经作废**：那是体内插桩 0 行得出的，
+   而换 import-time 包装后同一函数有日志。而且换注意力路由会移动悬崖，QSA 显然在参与。
+
+## 根因（12-12 已确认，单变量 A/B 闭合）
+
+活路径上的状态行号探针（win49）显示：GDN 每层的 conv/ssm 状态张量只有 **32 行**
+（`Mamba backing 139264 bytes/block instead of padded 393216 (32 rows …)`），
+但每个 prefill 步实际使用的行号是 **块表第 0 列的 block id**，而这些 id 来自与 attention
+共用的**全局 BlockPool**：
+
+```
+短请求   own=[1] [3] [6] [7] [8] [9]        在范围内
+needle1  own=[3]      needle2 own=[119]
+needle3  own=[7]      needle4 own=[161]     ← 32 行张量被索引到 119/161
+```
+
+写这些行的代码是 `_310p/ops/fla/gdn_310.py` 里的
+`state_rows.index_copy_(0, non_spec_state_indices_tensor, last_recurrent_state)` 和
+`npu_causal_conv1d_310(cache_indices=non_spec_state_indices_tensor)` —— **NPU 上没有边界检查**，
+状态张量只在引擎启动时 `torch.zeros` 一次，之后没有任何复位路径（`MTP n=1` 下
+`_needs_kv_cache_zeroing_310p` 返回 False，`new_block_ids_to_zero` 被主动置 None）。
+⇒ 请求落在高 id 上时，它的 recurrent state 读写**打到张量之外**：请求自己仍然自洽
+（读写同一错地址），但被踩到的邻居让**之后所有请求**变垃圾；踩得更远就落到未映射页
+⇒ `MTE accesses an invalid GM address` / aicore 507015。
+
+这统一解释了：污染与内容/`max_model_len` 无关、win40 强制 KV 清零无效、悬崖随注意力路由
+（决定每请求吃多少 attention 块）移动、以及"有时好好的、越长越坏"的间歇性
+（id 取决于 free list 回收顺序）。
+
+`rows=32` 这个裁切来自我们自己的省显存补丁（`Q4_MAMBA_ROWS=auto`：
+`need = (1+num_spec_blocks) × 簇内组数 × (并发+1) + 1 → 32`），
+配套给 mamba 簇建了 32-id 的独立 BlockPool（`patch_kv_cache_coordinator.py`），
+但**到达 worker 的那个 id 并不在那个池里**——错配就是这么来的。
+
+**修复与归因（chain50，同一挂载表、同一 BLOCKS=1000，只改一个开关）**：
+
+| `Q4_MAMBA_ROWS` | 44,714 | 44,714（连跑） | 121,890 | 200,000 |
+|---|---|---|---|---|
+| `off`（状态行数 = `num_blocks` = 全局 id 上界） | PASS | **PASS** | **PASS** 134 s | **PASS** 245 s |
+| `auto`（32 行，控制组） | PASS | **垃圾** | **垃圾** | **HTTP 500 / 引擎死** |
+
+两行的判分（15/16）与 decode（32.1 / 31.6 tok/s）同档 ⇒ 没有速度混淆项。
+控制组复现的正是历史上每一次现场：第一条长请求成功 → 第二条同长度吐
+`角度有 representation有志刚hal…` → 120K 吐 `<|fim_prefix|> The 3 fully aranglerangle…` → 200K 打死引擎。
+
+## 定版口径（修复后）
+
+`--max-model-len 262144`、`--num-gpu-blocks-override 1000`、`Q4_MAMBA_ROWS=off`。
+重认证（`bench/certify_*.sh` 同级电池，全绿）：
+
+```
+needle 8,150 PASS(8.7s) → 60,950 PASS(63.7s) → 121,890 PASS(136.1s) → 203,114 PASS(247.7s)
+300,000 tok → HTTP 400 干净拒绝，health_after=200，引擎存活（护栏仍在）
+判分 16/16 ×3；prefill 998–1,027 tok/s；N=1 31.4 / N=2 42.5 / N=4 82.0；N=8 并发存活；多模态 4/4
+```
+
+代价：状态行数 = 块数 ⇒ 30 层 × 1000 行 × 139 KB ≈ 4.18 GB 从 KV 预算里拿走，块数 1800→1000
+（KV 池 691,200 → 384,000 tokens，仍可 8×45,056 或单条 262,144）。
+
+## 修复之后仍然开放的第二个问题：并发长 prefill（12-12）
+
+把状态行越界修掉之后，**顺序**长上下文是安全的（连打 4 种 payload 变体的 44K、再加 120K 与 200K，全部逐字符命中，服务零重启）。但只要**两条长请求共享同一个调度步**，故障就回来：
+
+```
+120K || 120K  -> 一条 PASS(169s)，另一条垃圾
+200K || 44K   -> 引擎死（RemoteDisconnected），后续请求 Connection refused
+```
+
+对照事实：`npre=2` 本身无害（两条**短** prefill 进步一直存在、判分 16/16），致命的是**两条"还在分块续跑"的长 prefill 进步**。
+
+零代码缓解（已验证）：把 KV 池缩到 **`--num-gpu-blocks-override 600`**（230,400 token）⇒ 一条 120K 需要 318 块，`2×318=636>600`，两条长请求不可能同时被 admission，只能串行：
+
+```
+120K-a PASS 135.2s │ 120K-b PASS 269.8s │ 44K PASS 45.9s │ 200K PASS 290.6s
+三条 120K 同时提交：135.1 / 269.8 / 404.4s 全部 PASS（排队而非串线）
+```
+
+代价与局限：并发容量下降（8×45K 勉强、两条 ≥115K 不行），且这是**软边**——两条 ~105K 仍可进步。因此真正的修法是在调度器里实现等价于 `max_num_partial_prefills=1` 的限制（本版 vLLM 无此开关），使"每步最多一个未完成 prefill"，保留并发解码，从而把 KV 池恢复到 384,000 token。
+
+## 仍然开放
+
+- **把这 4.18 GB 换回来**：真正的错配是"状态行号取块表第 0 列"与"mamba 组本应有自己的紧凑 id 空间"
+  （`ops/gdn_attn_builder.py:826` vs `patch_kv_cache_coordinator.py` 的 32-id 池）。
+  把行号改成紧凑 id，就能把状态行降回几十行、块数恢复 1800。
+  试过加大块数粒度换显存（`patch_mamba_config_310` 只在 `block_size < attn_block_size` 时改写，
+  显式更大值会保留）：`BS=768 / BLOCKS=500` 确实把状态显存减半（4.18→2.09 GB）、判分 16/16、
+  44K×2 与 121,890 干净、还把 N=4 聚合抬到 91.3，**但 203,114 的 needle 超过探针的每请求超时**
+  （BS=384 时 248 s 完成）⇒ "200K 可证"这条会退化，所以定版仍是 BS=384 / BLOCKS=1000。
+  `BS=1536` 更极端：prefill 正常（955 tok/s）、44K 干净，但 120K/200K 都超时。
+- **越界写的落点**没有单独追（修复后已无关紧要）；`Q4_STATE_ID_CHECK` / `Q4_STATE_ID_GUARD`
+  两个探针已实现（打印 `max(state_id)` vs `rows`；把越界 id 折到 scratch 行），可作同类问题的通用保险。
+- **⚠ 未验证的疑点（不是已证根因）**：稀疏注意力的 indexer 里 `P2` 在槽位侧是 65,536、
+  在分配侧是 262,144；若成立会把压缩缓存的写入折叠到 page 0，那是另一个跨请求串线源。
+  目前 200K needle 连跑干净 ⇒ 没有实测证据，列为待查。
+
+定版速度参考（修复后、`:8019`）：prefill 998–1,027 tok/s、N=1 31.4、N=2 42.5、
+N=4 82.0 tok/s 聚合、判分 16/16。

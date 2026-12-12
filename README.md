@@ -10,22 +10,25 @@
 > TL;DR (EN) — We ported and shipped Qwen4-35B-A3B (MoE + GDN + QSA) on 8× Ascend 310P3
 > with W8A8 quantization under vLLM-Ascend, reached ~1,000 tok/s prefill, 32 tok/s
 > single-stream decode, 4-way concurrency at ~90 tok/s aggregate, working vision input,
-> and a *verified-correct* 71k-token context. Long context is still broken above ~85k
-> tokens with a device-level MTE fault; this repo documents the whole investigation,
-> including the fixes we proved were **not** the cause.
+> and a *verified-correct* 203,114-token context (300k requests get a clean HTTP 400).
+> The long-context failure — device-level MTE faults plus one successful long request
+> poisoning every later request — turned out to be **out-of-bounds recurrent-state
+> addressing** caused by our own memory-saving patch; see docs/LONG_CONTEXT.md, which
+> also documents the many fixes we proved were **not** the cause.
 
 ## 实测状态（定版配置，TP8 + MTP n=1 + W8A8 + 8×310P3）
 
 | 项目 | 实测 | 口径 |
 |---|---|---|
 | Prefill | **951–1,041 tok/s** | 4k–32k 提示词，`prefill_sweep.py` |
-| 单流解码 | **31.8–32.8 tok/s** | `bench_q4.py --n 1`，FULL_DECODE_ONLY 图内 |
-| N=2 / N=4 聚合 | **44.8 / 83–91 tok/s** | 并发请求 |
+| 单流解码 | **31.4–32.9 tok/s** | `bench_q4.py --n 1`，FULL_DECODE_ONLY 图内 |
+| N=2 / N=4 聚合 | **42.5–44.7 / 82.0–91.3 tok/s** | 并发请求（同一配置两次测得的带） |
 | N=8 | 聚合 ~28 tok/s（掉出 CUDA/NPU graph） | 只保证可用 |
 | 质量 | **16/16 判分 ×3**（干净启动后） | `score_q4c.py --skip-needle` |
-| 上下文（正确性） | **71,114 tokens 通过**，≥85,000 触发设备故障 | needle + `context_ladder.sh` |
+| 上下文（正确性） | **203,114 tokens 逐字符命中**（8,150 → 60,950 → 121,890 → 203,114 全绿）；300,000 被干净 400 拒绝 | needle + `certify_wide_context.sh` |
+| 上下文 × 并发 | ⚠ **两条长 prefill 共享一个调度步仍会串线/崩引擎**（120K||120K 一条垃圾；200K||44K 引擎死）。已验证缓解：`--num-gpu-blocks-override 600` 让两条 ≥115K 无法同时 admission（实测三条 120K 全部 PASS，代价是并发容量）；根治＝自己实现 `max_num_partial_prefills=1`（本版 vLLM 无此开关） | `service/*_chain.sh` + 并发 needle 探针 |
 | 多模态 | **4/4 颜色问答正确**（同一服务、文本判分同时通过） | `mm_probe.py` |
-| KV 池 | 686,840 tokens（2.62 × 262,144） | `--num-gpu-blocks-override 1800` |
+| KV 池 | 384,000 tokens（1.47 × 262,144） | `--num-gpu-blocks-override 1000`（状态行数必须 = 块数，见 LONG_CONTEXT） |
 
 详见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) 与 [docs/LONG_CONTEXT.md](docs/LONG_CONTEXT.md)。
 
@@ -68,4 +71,6 @@ docs/     结论与踩坑：硬件事实、移植内容、性能与负结果、�
 权重与量化文件由各自的发布方许可约束。
 
 如果这份东西对你有帮助，欢迎提 issue：尤其是**你在 310P/310B 上跑 QSA(4:1 组压缩 + lightning
-indexer) 或 GDN 混合模型的经验**——上面的长上下文故障我们还没解决。
+indexer) 或 GDN 混合模型的经验**——上面那个长上下文故障最后是我们自己埋的（混合模型的
+recurrent 状态张量被裁到 32 行，而状态行号取的是全局 block id），我们花了十几个窗口才把
+"看起来像长度限制"的现象归因到它，所以特别想知道别人在这类模型上的踩坑与验证方法。

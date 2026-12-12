@@ -1,10 +1,19 @@
 # 性能：测到的、算出来的、以及被证伪的路线
 
 所有数字都是**同一台 8×310P3 机器、同一个定版配置**上测的：
-W8A8、TP8（dev 0-7，全 HCCS 互联）、`--max-num-batched-tokens 2048`、
-`--max-num-seqs 8`、`--gpu-memory-utilization 0.90`、`--num-gpu-blocks-override 1800`、
+W8A8、TP8（dev 0-7，全 HCCS 互联）、`--max-model-len 262144`、
+`--max-num-batched-tokens 2048`、`--max-num-seqs 8`、`--gpu-memory-utilization 0.90`、
+`--num-gpu-blocks-override 1000`（12-12 起，见下）、
 `cudagraph_mode=FULL_DECODE_ONLY` + `cudagraph_capture_sizes=[1,2,8]`、
 MTP `num_speculative_tokens=1`、`--no-enable-prefix-caching`。
+
+> 12-12 之前这个头写的是 `--num-gpu-blocks-override 1800`。改成 1000 不是为了速度，
+> 而是长上下文根因修复的代价：混合模型的 recurrent 状态张量必须按**全局 block id 上界**
+> （= `num_blocks`）建行，否则 `_310p/ops/fla/gdn_310.py` 里的 `index_copy_` /
+> `npu_causal_conv1d_310(cache_indices=…)` 会越界读写显存（详见 `LONG_CONTEXT.md`）。
+> 状态行数 = 块数 ⇒ 每块要同时付 attention 页和 30 层状态页，于是块数被迫减半。
+> 修复后的定版实测（同机同栈）：prefill 998–1,027 tok/s、**N=1 31.4 / N=2 42.5 /
+> N=4 82.0**、判分 16/16×3、needle 一直到 **203,114 token 逐字符命中**。
 
 ## 稳态数字
 
@@ -18,7 +27,7 @@ MTP `num_speculative_tokens=1`、`--no-enable-prefix-caching`。
 | 每步解码耗时 | **≈54 ms** | |
 | 每步设备 op 数 | **≈12,900** | 平均 4.2 µs/op ⇒ **纯派发开销** |
 | 每步解码字节量 | 0.24 GB | ⇒ 不是带宽瓶颈（标定有效带宽 ≈84 GB/s） |
-| 每步 prefill 字节量 | 125.6 GB，其中 **49.35 GB(39%) 是 all_reduce** | |
+| 每步 prefill 字节量 | **96.6 GB**（copy/move 52.0 + layout 17.3；gemm 只有 5.9、通信只有 **0.29**） | 去重后的口径；旧版这里写的"125.6 GB / 其中 49.35 GB 是 all_reduce"是**把复合 op 的嵌套记录重复计了 3–4 遍**的假数，作废 |
 
 单流要翻倍，唯一出路是把每步 12,900 个 op 砍一半——这就是为什么下面这些"看起来该有用"的
 路线全都失败后，速度基本就卡在这里了。
@@ -35,7 +44,7 @@ MTP `num_speculative_tokens=1`、`--no-enable-prefix-caching`。
 | 加宽 `cudagraph_capture_sizes` | `no event resource` 直接炸 |
 | `enable_npugraph_ex` | 无收益 |
 | `--async-scheduling` | 无收益 |
-| 投机解码 n≥2 | 接受长度 2.25/2.33 好看，但**长上下文 prefill −42%** ⇒ 双刃剑，定版只用 n=1 |
+| 投机解码 n≥2 | 接受长度 2.25/2.33 好看，但当时测到**长上下文 prefill −42%（~1,000→500）** ⇒ 定版只用 n=1。**⚠ 这条否证的证据链不可靠**：那批测量做在"状态行越界正在踩显存"的引擎上（见 `LONG_CONTEXT.md`），而只加一层 MTP（≈+2.5 % FLOPs）不可能换 −42 % ⇒ 已在修复后的几何上重排复测，并检查一种具体解释：**开 spec 后整个模型是否退出 inductor 编译路径** |
 | "砍 aten 换 prefill" | `_wy16_leaf_inv_sub` 12,864 op/step（28% 的 op）删掉后 prefill 756/795/799，与对照 748–817 同档 ⇒ **null** |
 | GDN 全家（含 vendor chunk）优化 | 只占 prefill 墙钟 ~10%（`probe_fla3` 实证）；`chunk_size=32` 在 vendor 路径上炸 aicore 507015 |
 | bf16 matmul 当算力上限 | `bf16 mm 2048³ = 184 GFLOP/s`（这张卡上等于报废），所以 FLOPs/MFU 推出来的"上限"是错的 |

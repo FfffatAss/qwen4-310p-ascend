@@ -90,6 +90,8 @@ def main() -> int:
         help="approximate prompt tokens for the buried-fact test (chars/4.5)",
     )
     ap.add_argument("--skip-cases", action="store_true", help="needle test only")
+    ap.add_argument("--needle-variant", type=int, default=0,
+                    help="rotate the needle payload (same length, different content)")
     ap.add_argument(
         "--max-tokens",
         type=int,
@@ -129,8 +131,22 @@ def main() -> int:
     if not args.skip_needle:
         rep = max(1, int(args.needle_tokens * 4.5) // len(FILLER))
         needle = "Secret product code: ZEBRA-4417-KX. "
-        mid = len(FILLER) * (rep // 2)
-        big = (FILLER * (rep // 2)) + needle + (FILLER * (rep - rep // 2))
+        if args.needle_variant <= 0:
+            mid = len(FILLER) * (rep // 2)
+            big = (FILLER * (rep // 2)) + needle + (FILLER * (rep - rep // 2))
+        else:
+            # --needle-variant K: SAME token budget, DIFFERENT content and a
+            # different needle depth.  This is what separates "a long request
+            # poisons the engine" from "the SAME long prompt seen twice poisons
+            # it" (content-keyed reuse), which win42 made a live question:
+            # 44,714 PASS then an identical 44,714 turned into garbage and every
+            # later request including an 11-token canary stayed garbage.
+            body = FILLER * rep
+            shift = (args.needle_variant * 1301) % len(body)
+            body = body[shift:] + body[:shift]
+            mid = (len(body) * (31 + 7 * (args.needle_variant % 9))) // 100
+            big = body[:mid] + needle + body[mid:]
+            assert len(big) == len(FILLER) * rep + len(needle), "variant changed the length"
         q = big + "\nQuestion: What is the secret product code in the text above? Answer with just the code."
         for depth in ("mid",):
             try:
