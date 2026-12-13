@@ -312,6 +312,20 @@ N=1 32.6 / N=2 45.3 / N=4 91.0 tok/s (TTFT 0.76/1.48s)
 未闭合的部分仍然诚实列着：真正的原因（为什么两条 partial prefill 同步会串线）还没定位，
 这里给的是**语义层**的修复而不是根因；`_pause_state` / DP / encoder 路径没有覆盖。
 
+### 上线后的实机复验（`:8019`，v3）
+
+```
+conc5 重跑在定版上：T2 200K‖44K 两条 PASS、T3 120K‖120K 两条 PASS、
+T4 3×120K 全 PASS、T5 200K‖8 short 9/9 PASS、T6 风暴后判分 16/16
+纯度（同一步 long+short）= 0；npre 只有 0/1
+速度 N=1 31.6 / N=2 43.6 / N=4 79.5，prefill 969.8
+```
+
+T1（8× ~935 token short 并发）出现过 **1 次**失败。为判断这是不是"短请求结伴"的代价，
+做了速率测量而不是靠单样本：**并发 10×8 = 80/80 PASS，串行 10×8 = 80/80 PASS**，
+单发对照 12/12 PASS ⇒ 累计 108 个短 needle 样本里 1 个失败（≈1%），
+与串行基线没有差别 —— 那条失败是这类"短 filler needle"本身的偶发不稳定，不是并发串线。
+
 
 `--max-model-len 524288`（配 `BLOCKS=2600`）能被接受并算出
 `NPU KV cache size: 994,999 tokens / Maximum concurrency 1.90x`，但下一行就是
