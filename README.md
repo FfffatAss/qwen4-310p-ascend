@@ -26,9 +26,9 @@
 | N=8 | 聚合 ~28 tok/s（掉出 CUDA/NPU graph） | 只保证可用 |
 | 质量 | **16/16 判分 ×3**（干净启动后） | `score_q4c.py --skip-needle` |
 | 上下文（正确性） | **203,114 tokens 逐字符命中**（8,150 → 60,950 → 121,890 → 203,114 全绿）；300,000 被干净 400 拒绝 | needle + `certify_wide_context.sh` |
-| 上下文 × 并发 | ⚠ **两条长 prefill 共享一个调度步仍会串线/崩引擎**（120K||120K 一条垃圾；200K||44K 引擎死）。已验证缓解：`--num-gpu-blocks-override 600` 让两条 ≥115K 无法同时 admission（实测三条 120K 全部 PASS，代价是并发容量）；根治＝自己实现 `max_num_partial_prefills=1`（本版 vLLM 无此开关） | `service/*_chain.sh` + 并发 needle 探针 |
+| 上下文 × 并发 | ✅ **已根治**：调度器里自实现 `max_num_partial_prefills=1`（本版 vLLM 没有这个开关）。A/B（同一挂载表、`BLOCKS=2600`，只差一个环境变量）：cap=1 ⇒ `120K‖120K`、`200K‖44K`、`3×120K` **全部逐字符 PASS**、判分 16/16×2；cap=0 ⇒ `200K` fail、`x0` fail、判分掉到 15/16 | `tools/mk_partialsched.py` + `service/partial_prefill_cap_chain.sh` |
 | 多模态 | **4/4 颜色问答正确**（同一服务、文本判分同时通过） | `mm_probe.py` |
-| KV 池 | 384,000 tokens（1.47 × 262,144） | `--num-gpu-blocks-override 1000`（状态行数必须 = 块数，见 LONG_CONTEXT） |
+| KV 池 | **992,102 tokens（3.78 × 262,144）** | `--num-gpu-blocks-override 2600` + `Q4_MAX_PARTIAL_PREFILLS=1`；状态行数必须 = 块数（见 LONG_CONTEXT），每块 ≈9 MB/卡，每卡 KV 预算 28.64 GiB ⇒ 上限约 3,000 块 |
 
 详见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) 与 [docs/LONG_CONTEXT.md](docs/LONG_CONTEXT.md)。
 
@@ -58,9 +58,11 @@ docs/     结论与踩坑：硬件事实、移植内容、性能与负结果、�
 
 ## 已知未解
 
-- **≥85k tokens 会打死引擎**（`MTE accesses an invalid GM address` / 507015）。已经证伪
-  两条看起来最像的根因（`aclnnSearchSorted` 的 StructKernel、以及 FIA/GBSA 把"块表列数×128"
-  当可寻址长度的页单位错配）。调查数据和下一步在 [docs/LONG_CONTEXT.md](docs/LONG_CONTEXT.md)。
+- **>262,144 tokens 的上下文起不来**：`--max-model-len 524288` 能被接受并算出池子，但下一行就
+  在 `Capturing CUDA graphs (FULL): 0/2` 处 aicore 崩（`StructKernelNpuOpApi_17.cpp:169` /
+  `MulKernelNpuOpApi.cpp:54`）。先要隔离 graph（`--enforce-eager`）或缩 capture sizes 才谈得上 512K。
+  （原先记录的"≥85k 打死引擎"已经**结案**：那是混合模型 recurrent 状态张量被裁到 32 行、
+  而状态行号取全局 block id 造成的越界写，见 [docs/LONG_CONTEXT.md](docs/LONG_CONTEXT.md)。）
 - **单流 32 tok/s**：解码每步 ~12,900 个设备 op × ~4.2 µs = 54 ms，纯派发开销（字节量只有
   0.24 GB/步，跟带宽无关）。被证伪的加速路线列在 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)。
 

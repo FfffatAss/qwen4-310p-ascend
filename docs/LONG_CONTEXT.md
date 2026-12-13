@@ -165,6 +165,70 @@ needle 8,150 PASS(8.7s) → 60,950 PASS(63.7s) → 121,890 PASS(136.1s) → 203,
 
 代价与局限：并发容量下降（8×45K 勉强、两条 ≥115K 不行），且这是**软边**——两条 ~105K 仍可进步。因此真正的修法是在调度器里实现等价于 `max_num_partial_prefills=1` 的限制（本版 vLLM 无此开关），使"每步最多一个未完成 prefill"，保留并发解码，从而把 KV 池恢复到 384,000 token。
 
+## 根治补丁：自己实现 partial-prefill cap（`tools/mk_partialsched.py`）
+
+这版 vLLM(0.32) 的 `SchedulerConfig` 只有 `long_prefill_token_threshold`（token 预算防饿死，
+且注释明确"batch 里只有它自己时不生效"）、`long_prefill_token_threshold_adaptive`、
+`max_num_queued_reqs`——**没有** `max_num_partial_prefills`。所以 cap 自己写，6 个插入点、只追加、
+`Q4_MAX_PARTIAL_PREFILLS` 门控（不设 = 逐位等价）：
+
+| 位置 | 作用 |
+|---|---|
+| A counters | `schedule()` 开头取一次 env，初始化 `cap/prefills/decodes/deferred` |
+| B running-defer | RUNNING 循环里，**在 `num_new_tokens` 与 `allocate_slots` 之前**：已达 cap 且它还在 prefill ⇒ `req_index += 1; continue`（不分配任何块，请求留在 `self.running`） |
+| C running-count | chunk 提交后才计数 ⇒ "先烧槽位再 defer"不可能发生（反饿死证明） |
+| D waiting-defer | WAITING 循环里用内建 `skip_request()` 停车，末尾 prepend 回到队首（FCFS 不变） |
+| E waiting-count | 用 pre-chunk 的 `num_computed_tokens` 计数 |
+| F report | 限速一行 `Q4PP STEP cap= npre= ndec= deferred= …`；首次调用另打一行 `Q4PP GATE env=… cap=…`——**这行是挂载生效（且没有子类覆盖 `schedule()`）的判据** |
+
+谓词是 **prompt 相对**而不是 `num_tokens` 相对：解码态的不变式是
+`num_computed_tokens == num_tokens - 1`（最后一个采样 token 已计入但未计算），所以
+`num_tokens`-相对会把**每一个解码请求**当成 partial prefill，cap=1 就会冻结解码；
+`num_prompt_tokens` 入队后不再变，MTP 草稿被拒回滚 `num_computed_tokens` 也不会把它推回 prompt 之下。
+CPU 逻辑测试（纯 python，直接 `exec()` 生成器里的 helper 文本）覆盖：谓词在 MTP/异步占位/抢占回滚/
+invalid-block 重算下的取值、24 路解码不被 cap、`2×120K` 从 15 步变 30 步、deferral 不丢请求不泄漏块、
+`threshold` 与 cap 各自只管各自的东西、cap=2 允许两条但禁止第三条。
+
+**注意本版的一个坑**：`Scheduler` 上没有 `kv_holding_waiting` 与 `_inflight_prefills`，
+而 report 整体在 `try/except` 里 ⇒ 直接属性访问会把所有探针行吞掉，看起来就像 cap 没生效。
+helper 用 `getattr(..., None) or ()` 取，才有活性证明。
+
+## A/B 判定（chain56，12-13）：cap 成立
+
+同一挂载表（`mounts200sched.txt`）、同一几何（`BLOCKS=2600`，池 992,102 tokens），
+只改 `Q4_MAX_PARTIAL_PREFILLS`：
+
+| 并发形状 | cap=1 | cap=0（控制行，补丁挂着但不生效） |
+|---|---|---|
+| `120K ‖ 120K` | a PASS 169.9s / b PASS 270.3s | a PASS 171.1s / b PASS 270.9s |
+| `200K ‖ 44K` | **200K PASS 290.8s**，44K PASS 78.2s | **200K fail**（44K PASS 78.5s） |
+| `3×120K` 超订 | x0/x1/x2 = 305.0 / 167.7 / 405.5s 全 PASS | x1 PASS 171.2s / x2 PASS 309.8s / **x0 fail 406.2s** |
+| 判分（探针前后各一次） | **16/16 ×2**，agg_decode 32.5 | **15/16 ×2**，agg_decode 32.0 |
+| 补丁活性 | `Q4PP GATE env=1 cap=1`；`Q4PP STEP` 里 `npre` **只出现 0/1** | `Q4PP GATE env=0 cap=0`（无 STEP 行） |
+
+⇒ 长 prefill 一旦被限制成"每步一个"，同一批里的第二条就只会排队，不会串线；
+解码并发完全不受限（同一行里 `ndec` 正常增长）。控制行必须**也能复现故障**，
+否则"挂载本身改变了行为"就无法排除——它复现了（2 条 needle fail + 判分从 16/16 掉到 15/16）。
+
+定版因此直接采用：`--num-gpu-blocks-override 2600` + `Q4_MAX_PARTIAL_PREFILLS=1` +
+挂载打过补丁的 `scheduler.py`。切换后的重认证（`:8019`）：
+needle 8,150 → 60,950 → 121,890 → **203,114 全 PASS**，300,000 仍是 HTTP 400 干净拒绝，
+多模态 **4/4**，N=8 并发存活，prefill 958–973 tok/s，N=1 31.3 tok/s。
+
+## 上下文另一侧的硬上限：524,288 在 graph capture 就起不来（12-13）
+
+`--max-model-len 524288`（配 `BLOCKS=2600`）能被接受并算出
+`NPU KV cache size: 994,999 tokens / Maximum concurrency 1.90x`，但下一行就是
+`Capturing CUDA graphs (FULL): 0/2` → **aicore exception（retCode=0x26）**，点名
+`StructKernelNpuOpApi_17.cpp:169`（inductor 融合核）与 `MulKernelNpuOpApi.cpp:54`，
+伴随 `aclrtAllocatorGetByStream failed / stream is not registered`，最终
+`Engine core initialization failed`。
+
+⇒ 262,144 之上不是"请求被拒"而是**引擎起不来**，且崩在编译图而不是运行时寻址，
+像是按 `max_model_len` 生成的形状把 StructKernel 的定长参数撑爆。这**不是**下面 QSA `P2=262,144`
+疑点的证据（还没跑到请求）。要上 512K 得先隔离 graph（`--enforce-eager`）或缩 `CAPS`；
+定版保持 **262,144**。
+
 ## 仍然开放
 
 - **把这 4.18 GB 换回来**：真正的错配是"状态行号取块表第 0 列"与"mamba 组本应有自己的紧凑 id 空间"

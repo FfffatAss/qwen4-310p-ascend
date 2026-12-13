@@ -15,6 +15,22 @@ MTP `num_speculative_tokens=1`、`--no-enable-prefix-caching`。
 > 修复后的定版实测（同机同栈）：prefill 998–1,027 tok/s、**N=1 31.4 / N=2 42.5 /
 > N=4 82.0**、判分 16/16×3、needle 一直到 **203,114 token 逐字符命中**。
 
+> **12-13 实测推翻了上面"块数被迫减半"这个推算。** 定版（`BLOCKS=1000`）跑起来每卡只有
+> **21.9/44.2 GiB**，而引擎自己报告每卡 KV 预算还能给到 **28.64 GiB**（现在只用了 9.16 GiB）。
+> 于是把块数抬到 **2600** 重测一整行：
+>
+> ```
+> NPU KV cache size: 992,102 tokens, Maximum concurrency for 262,144 tokens per request: 3.78x
+> HBM 36.3/44.2 GiB per chip, 零 OOM；判分 16/16；agg_decode 32.3 tok/s；
+> needle 206,282 token PASS(250.8s)（与 BLOCKS=1000 时的 247.7s 同档）
+> ```
+>
+> ⇒ **上下文容量 384,000 → 992,102 token 是白拿的**，速度/质量都没有代价；"状态行 = 块数"
+> 只是让每块同时付 attention 页 + 30 层状态页（≈9 MB/块/卡），并没有把可用块数压到 1000。
+> 上限大致是 3,000 块（28.64 GiB ÷ 9.16 GiB × 1000），2600 留了 ~8 GiB 余量所以选它。
+> 唯一的前置条件是并发缺口必须先修好——池越大，两条长请求同时 admission 越容易，见
+> `LONG_CONTEXT.md` 的"并发长 prefill"一节。
+
 ## 稳态数字
 
 | 指标 | 值 | 备注 |
