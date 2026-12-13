@@ -44,7 +44,7 @@ if [ "$age" -lt "$LOADING" ]; then
   exit 0
 fi
 
-ans=$(curl -s -m 60 "http://127.0.0.1:$PORT/v1/completions" \
+ans=$(curl -s -m "${CANARY_T:-180}" "http://127.0.0.1:$PORT/v1/completions" \
       -H 'Content-Type: application/json' \
       -d '{"model":"Qwen4","prompt":"What is 17*23? Answer with just the number.","max_tokens":16,"temperature":0}' \
       2>/dev/null | tr -d '\n')
@@ -52,12 +52,28 @@ case "$ans" in
   *391*) log "OK  canary=391"; echo 0 > $STATE; exit 0 ;;
 esac
 
+# Saturation is not death (12-13).  With the partial-prefill cap
+# (Q4_MAX_PARTIAL_PREFILLS=1) a short request can legitimately wait behind ONE long
+# prefill -- a 200K prompt needs ~250 s -- so the old 60 s canary timeout plus two
+# strikes restarted a *healthy but busy* engine at 00:29 and destroyed an in-flight
+# concurrency probe.  Only count a failure when /health also fails or the engine is
+# idle; the poisoned-garbage mode this watchdog was written for answers fast and wrong
+# while idle, so it is still caught.
+hcode=$(curl -s -o /dev/null -w "%{http_code}" -m 10 "http://127.0.0.1:$PORT/health" 2>/dev/null)
+busy=$(curl -s -m 10 "http://127.0.0.1:$PORT/metrics" 2>/dev/null \
+       | grep -E "^vllm:num_requests_(running|waiting)" | awk '{s+=$2} END {printf "%d", s+0}')
+if [ "$hcode" = "200" ] && [ "${busy:-0}" -gt 0 ]; then
+  log "SATURATED canary slow/empty but /health=200 busy=${busy} (in-flight work, not restarting)"
+  echo 0 > $STATE
+  exit 0
+fi
+
 fails=$(cat $STATE 2>/dev/null || echo 0)
 fails=$((fails + 1))
 echo $fails > $STATE
 brief=$(echo "$ans" | head -c 120)
-log "FAIL #$fails canary_missing_391 resp=${brief}"
-if [ "$fails" -ge 2 ]; then
+log "FAIL #$fails canary_missing_391 health=$hcode busy=${busy:-?} resp=${brief}"
+if [ "$fails" -ge "${STRIKES:-3}" ]; then
   log "RESTART $SVC after $fails consecutive failures"
   sudo systemctl restart $SVC
   echo 0 > $STATE

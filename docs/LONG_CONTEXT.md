@@ -206,6 +206,10 @@ helper 用 `getattr(..., None) or ()` 取，才有活性证明。
 | 判分（探针前后各一次） | **16/16 ×2**，agg_decode 32.5 | **15/16 ×2**，agg_decode 32.0 |
 | 补丁活性 | `Q4PP GATE env=1 cap=1`；`Q4PP STEP` 里 `npre` **只出现 0/1** | `Q4PP GATE env=0 cap=0`（无 STEP 行） |
 
+（判分那一栏的 15/16 是 `fib(n)` 被 224 token 截断的"答得太长"软失败，不是垃圾输出，
+属于历史 15–16/16 抖动带；**决定性证据是 needle**：控制行两次把 200K 与 x0 答错，
+而 cap=1 一行不漏。）
+
 ⇒ 长 prefill 一旦被限制成"每步一个"，同一批里的第二条就只会排队，不会串线；
 解码并发完全不受限（同一行里 `ndec` 正常增长）。控制行必须**也能复现故障**，
 否则"挂载本身改变了行为"就无法排除——它复现了（2 条 needle fail + 判分从 16/16 掉到 15/16）。
@@ -215,7 +219,99 @@ helper 用 `getattr(..., None) or ()` 取，才有活性证明。
 needle 8,150 → 60,950 → 121,890 → **203,114 全 PASS**，300,000 仍是 HTTP 400 干净拒绝，
 多模态 **4/4**，N=8 并发存活，prefill 958–973 tok/s，N=1 31.3 tok/s。
 
-## 上下文另一侧的硬上限：524,288 在 graph capture 就起不来（12-13）
+## 阈值的负结果：`Q4_PP_LONG_TOKENS=1024` 把速度拿回来但把故障放回来（12-13）
+
+`cap=1` 不区分长短，副作用很实在（定版重认证 + 复测两次一致）：
+
+| | cap=1（无阈值） | 无 cap |
+|---|---|---|
+| N=2 / N=4 聚合 | 42.3 / **62.2** | 42.5 / **82.0–91.3** |
+| N=4 TTFT | 1.81 / 2.99 s | <1 s |
+| canary 等待 | 最长 ≈ 一条 200K 的 prefill（~250 s） | 立即 |
+
+（后者还不是纸面问题：看门狗在 60 s 超时下连续两次没拿到 canary，就把一个**健康但繁忙**的引擎
+`systemctl restart` 了，把在跑的探针全部打断。看门狗因此加了 saturation 豁免：
+canary 不答时若 `/health=200` 且 `num_requests_{running,waiting}>0` 就记 `SATURATED` 不计失败。）
+
+于是加了 `Q4_PP_LONG_TOKENS`（`tools/mk_partialsched2.py`）：只有"剩余 prompt ≥ 阈值"的请求才占额度/被拦，
+`threshold=0` 可证明与上一节逐位等价。**阈值取 1024 的结果**（`BLOCKS=2600`，`cap=1`）：
+
+```
+N=1 32.7 / N=2 44.9 / N=4 106.6 tok/s (TTFT 0.84s)      ← 比无 cap 的 82–91 还高
+判分 15/16 ×2
+200K || 1K   : 1K PASS(34.2s)   200K FAIL(245.9s)
+120K || 120K : 两条 PASS
+200K || 44K  : 44K PASS(79.9s)  200K FAIL(289.4s)       ← 只有 44K 的 <1024 token 尾巴允许与 200K 同步
+3×120K       : 全 PASS
+```
+
+（`15/16` 与上一节一样是 `fib(n)` 被 224 token 截断的软失败，属历史 15–16/16 抖动带；
+决定性证据是两条 200K needle 答错。）
+
+⇒ **"两条 partial prefill 同步"本身就是触发条件，chunk 量级只改变表现**：44K 的最后一段
+（<1024 token）与 200K 的块同步进步，就足以让 200K 整条答错。所以阈值不能靠"足够小就安全"来论证，
+除非把混合窗口压到实测无害的量级（历史上 `70‖70` 是无害的）。
+后续实验是把阈值降到 128（混合块 ≤127 token）；若仍失败，则正确语义应是
+**"本步已有 long 在飞 ⇒ 任何 pending 请求都拦"**（短请求也要等，代价是队头阻塞回来）。
+
+## 把混合窗口压到 128：`Q4_PP_LONG_TOKENS=128` 实测（12-13）
+
+同一 v2 补丁文件，阈值从 1024 降到 128（`BLOCKS=2600`，`cap=1`）：
+
+```
+N=1 32.7 / N=2 45.4 / N=4 107.9 tok/s (TTFT 0.76s)      prefill 968    SCORE 15/16（fib TRUNC）
+200K || 1K    : 两条 PASS(247.0 / 36.6s)
+120K || 120K  : 两条 PASS(169.7 / 270.0s)
+200K || 44K   : 两条 PASS(290.7 / 78.1s)                 ← 上一节在这里 fail
+3×120K        : 全 PASS(169.6 / 304.7 / 405.1s)
+200K || 10 短问答: 200K PASS(252.6s) 且 10 条短问答全部正确
+200K || 142tok: 200K PASS；142tok needle fail             ← 见下
+```
+
+⇒ 把允许的重叠压到 ≤127 token 之后，**所有历史致命形状都变绿**，而 N=4 保持 107.9。
+唯一失败是一条 142-token 的 needle：142 ≥ 128 因此它算 long，且只需一块就能跑完，
+几乎不可能与 200K 同步进步 —— 更像"这个尺寸的 needle 测试本身不可靠"。
+为了把"测试退化"和"并发串线"分开，探针（`bench/concurrency_probe_shortmix.sh`）加了
+**T0 单发对照**：同一个尺寸先单独跑一次。
+
+## v3：按总 prompt 静态分类 + "纯步"规则（`tools/mk_partialsched_purestep.py`）
+
+v2 的漏洞是**用 remaining 分类**：一条长请求的最后一段会变成"短"，从而与另一条长请求同步进步
+（chain59 正是这样失手的）。v3 改两条：
+
+1. **静态分类**：`short = num_prompt_tokens < threshold` —— 与已算多少无关，长请求的尾巴永远在额度内；
+2. **纯步规则**：一步之内要么 ≤cap 个 long chunk，要么任意多个 short chunk，**绝不混合**
+   （`LONG gated if prefills>=cap or shorts>=1`；`SHORT gated if prefills>=1`）。
+   `threshold<=0` 时没有 short，规则逐位退化成 v1（672 组门控对拍 + 7 条 v1 场景轨迹一致）。
+
+CPU 逻辑测试（76 项）里显式复现了 v2 的致命步 `{"A":1024,"B":700}` 并证明 v3 会把 B 推迟；
+长跑 31 步 `max_pre=1 / impure=0 / empty=0`。残留风险：八个 <threshold 的 short 同步进步最坏
+≈ 8×(threshold−1) token/步，这个量级没实测过；`_pause_state`、DP 的 `defer_prefills`、encoder
+请求没有在模拟里覆盖。上线判定要看机器侧的**纯度统计**：日志里"同一步既有 `npre>0` 又有 `nshort>0`"
+的次数必须为 0。
+
+### chain61 判定：v3 全绿，成为新定版
+
+`mounts202sched3.txt` + `cap=1` + `Q4_PP_LONG_TOKENS=1024` + `BLOCKS=2600`：
+
+```
+Q4PP GATE env=1 cap=1 longthr=1024 short_below=prompt      ← 静态分类被 announce
+T0 单发 934tok needle        PASS(1.8s)
+T1 8× ~935tok short 并发     8/8 PASS(13.3–15.4s)          ← v3 新允许的量级，实测无害
+T2 200K || 44K               两条 PASS(290.0 / 77.9s)
+T3 120K || 120K              两条 PASS(269.3 / 169.3s)
+T4 3×120K 超订               全 PASS(169.3 / 301.9 / 404.2s)
+T5 200K || 8 short           9/9 PASS（短的最长 20.9s，未被饿死）
+T6 判分                      16/16（风暴之后）
+纯度：同一步 long+short 混跑的步数 = 0；`npre>=2` = 0
+N=1 32.6 / N=2 45.3 / N=4 91.0 tok/s (TTFT 0.76/1.48s)
+```
+
+⇒ 定版从"cap-only（N=4 62.2）"切到"**v3 纯步 cap + longthr=1024**"：短请求可以结伴进步
+（N=4 回到 91，比无 cap 时代的 82–91 更好），长请求与任何东西都不同步进步。
+未闭合的部分仍然诚实列着：真正的原因（为什么两条 partial prefill 同步会串线）还没定位，
+这里给的是**语义层**的修复而不是根因；`_pause_state` / DP / encoder 路径没有覆盖。
+
 
 `--max-model-len 524288`（配 `BLOCKS=2600`）能被接受并算出
 `NPU KV cache size: 994,999 tokens / Maximum concurrency 1.90x`，但下一行就是

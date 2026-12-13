@@ -22,13 +22,13 @@
 |---|---|---|
 | Prefill | **951–1,041 tok/s** | 4k–32k 提示词，`prefill_sweep.py` |
 | 单流解码 | **31.4–32.9 tok/s** | `bench_q4.py --n 1`，FULL_DECODE_ONLY 图内 |
-| N=2 / N=4 聚合 | **42.5–44.7 / 82.0–91.3 tok/s** | 并发请求（同一配置两次测得的带） |
+| N=2 / N=4 聚合 | **45.3 / 91.0 tok/s**（v3 纯步 cap 下）；对照：无 cap 82.0–91.3，cap-only **62.2** | 并发请求，TTFT 0.76/1.48 s |
 | N=8 | 聚合 ~28 tok/s（掉出 CUDA/NPU graph） | 只保证可用 |
-| 质量 | **16/16 判分 ×3**（干净启动后） | `score_q4c.py --skip-needle` |
+| 质量 | **16/16 判分 ×3**（干净启动后），并发风暴之后仍是 **16/16** | `score_q4c.py --skip-needle` |
 | 上下文（正确性） | **203,114 tokens 逐字符命中**（8,150 → 60,950 → 121,890 → 203,114 全绿）；300,000 被干净 400 拒绝 | needle + `certify_wide_context.sh` |
-| 上下文 × 并发 | ✅ **已根治**：调度器里自实现 `max_num_partial_prefills=1`（本版 vLLM 没有这个开关）。A/B（同一挂载表、`BLOCKS=2600`，只差一个环境变量）：cap=1 ⇒ `120K‖120K`、`200K‖44K`、`3×120K` **全部逐字符 PASS**、判分 16/16×2；cap=0 ⇒ `200K` fail、`x0` fail、判分掉到 15/16 | `tools/mk_partialsched.py` + `service/partial_prefill_cap_chain.sh` |
+| 上下文 × 并发 | ✅ **已根治**：在调度器里自实现 `max_num_partial_prefills` 等价物（本版 vLLM 没有这个开关），并且只串行"长"prefill —— 按**总 prompt 长度**静态分类，每步要么 1 个 long chunk 要么任意多个 short chunk，**绝不混合**。A/B 证明 cap=1 ⇒ `120K‖120K`、`200K‖44K`、`3×120K` 全 PASS；阈值放太松（按 remaining 分类，长请求尾巴脱管）会把故障放回来 —— 见 docs/LONG_CONTEXT.md 三节实验 | `tools/mk_partialsched*.py` + `service/*_chain.sh` + `bench/concurrency_probe*.sh` |
 | 多模态 | **4/4 颜色问答正确**（同一服务、文本判分同时通过） | `mm_probe.py` |
-| KV 池 | **992,102 tokens（3.78 × 262,144）** | `--num-gpu-blocks-override 2600` + `Q4_MAX_PARTIAL_PREFILLS=1`；状态行数必须 = 块数（见 LONG_CONTEXT），每块 ≈9 MB/卡，每卡 KV 预算 28.64 GiB ⇒ 上限约 3,000 块 |
+| KV 池 | **992,102 tokens（3.78 × 262,144）** | `--num-gpu-blocks-override 2600` + `Q4_MAX_PARTIAL_PREFILLS=1 Q4_PP_LONG_TOKENS=1024`；状态行数必须 = 块数（见 LONG_CONTEXT），每块 ≈9 MB/卡，每卡 KV 预算 28.64 GiB ⇒ 上限约 3,000 块 |
 
 详见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) 与 [docs/LONG_CONTEXT.md](docs/LONG_CONTEXT.md)。
 
