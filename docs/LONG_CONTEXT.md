@@ -335,8 +335,8 @@ T1（8× ~935 token short 并发）出现过 **1 次**失败。为判断这是�
 `Engine core initialization failed`。
 
 ⇒ 262,144 之上不是"请求被拒"而是**引擎起不来**，且崩在编译图而不是运行时寻址，
-像是按 `max_model_len` 生成的形状把 StructKernel 的定长参数撑爆。这**不是**下面 QSA `P2=262,144`
-疑点的证据（还没跑到请求）。要上 512K 得先隔离 graph（`--enforce-eager`）或缩 `CAPS`；
+像是按 `max_model_len` 生成的形状把 StructKernel 的定长参数撑爆。这跟 QSA 的页容量无关
+（还没跑到请求；而且那对 65,536/262,144 常量后来被证伪，见"仍然开放"）。要上 512K 得先隔离 graph（`--enforce-eager`）或缩 `CAPS`；
 定版保持 **262,144**。
 
 ## 仍然开放
@@ -351,9 +351,132 @@ T1（8× ~935 token short 并发）出现过 **1 次**失败。为判断这是�
   `BS=1536` 更极端：prefill 正常（955 tok/s）、44K 干净，但 120K/200K 都超时。
 - **越界写的落点**没有单独追（修复后已无关紧要）；`Q4_STATE_ID_CHECK` / `Q4_STATE_ID_GUARD`
   两个探针已实现（打印 `max(state_id)` vs `rows`；把越界 id 折到 scratch 行），可作同类问题的通用保险。
-- **⚠ 未验证的疑点（不是已证根因）**：稀疏注意力的 indexer 里 `P2` 在槽位侧是 65,536、
-  在分配侧是 262,144；若成立会把压缩缓存的写入折叠到 page 0，那是另一个跨请求串线源。
-  目前 200K needle 连跑干净 ⇒ 没有实测证据，列为待查。
+- **indexer 容量疑点：已查证并作废**。把那 5 个 QSA 融合算子的 `def.cpp` 读完，
+  常量其实是 `MISS_CAPACITY = 32768`、`MAX_SOURCE_CAPACITY = 2^21`，块表上限
+  `<= 16384 blocks`（host 侧硬校验，超了是报错而不是静默越界），全树里没有 65,536/262,144
+  这对值。更关键的是这 5 个算子（`compressor*`、`indexer_compress_epilog_v2`、
+  `fused_lightning_indexer_manage`、`fused_scatter_copy_sparse_flash_attention`）
+  **根本不注册 `ascend310p`**（只有 910B / 910_93 / 950）⇒ 它们不在我们的执行路径上。
+  310P 上真正跑的 QSA 内核是 `npu_lightning_indexer_v2(+_metadata)`、
+  `npu_fused_infer_attention_score_v2`（FIA，逻辑 KV ≤24K）与
+  `generic_block_sparse_attention`（GBSA，更长），加上 `ops/triton/qwen4_exp/qsa.py` 那几个 kernel。
+- **FIA 页地址疑点：同样已证伪**（把它写死在这里，是为了省掉下一个人重走一遍的时间）。
+  `prepare_qsa_fia_paged_kv` 的 `page_count` 确实来自
+  `seq_lens_cpu_upper_bound = optimistic_seq_lens_cpu`，但按构造它伤不到人：
+  QSA 组块表（`worker/block_table.py`）里存的已经是**逻辑 128-token 页号 `phys*3+k`**，
+  而 `fia.py:82-86` 的视图 `physical_pages = 6N-1` 恰好覆盖整个 slab（最大合法 id `6N-2`）；
+  未分配列填 **0 而不是 -1**（`PAD_SLOT_ID` 只用于 `slot_mapping`）⇒ `clamp_min(0)` 是空操作；
+  且 FIA 只管逻辑 KV ≤24,576（`attention_dispatch.py:11`）⇒ `page_count ≤ 208 ≪ 7800`。
+  选组侧全部按长度钳制，KV 在 attention 之前就已写入。更致命的是
+  **长 prefill 的块走 GBSA 而不是 FIA**，跟"两条长 prefill 同时在飞"这个触发条件对不上。
+- **⚠ 但上面整条 QSA 线索对本部署是死代码：定版根本不走 QSA。**
+  checkpoint 的 `text_config` 里**没有任何 `indexer_*` 键** ⇒
+  `models/qwen4_exp/model.py:247` 的 `use_qsa = getattr(config, "indexer_n_heads", None) is not None`
+  为 False ⇒ 注意力层是稠密 `Qwen3NextAttention`，
+  `attention_dispatch.py`/`fia.py`/`gbsa.py`/`lightning_indexer.py` **一行都不执行**
+  （这也正是 310P 上唯一可行的选择：`lightning_indexer`、`generic_block_sparse_attention`、
+  `fused_infer_attention_score_v2` 在 310P 的 tiling 普查里全部不存在）。
+  实测证据：给这三处挂上探针后，**探针模块装上了（`QSA_INSTALL` 每 worker 一条）但一次都没触发**，
+  而同一挂载表里的 GDN 探针正常出货 ⇒ 不是挂载失败，是路径不存在。
+  连带结论：我们挂在 `attention_dispatch.py` 里的 `QSA_FIA_MAX_LOGICAL_KV_LENGTH = 1e9`
+  （"所有 prefill 走 FIA"）**是惰性的**，对上下文悬崖没有任何作用 —— 之前把它当定版事实是错的。
 
 定版速度参考（修复后、`:8019`）：prefill 998–1,027 tok/s、N=1 31.4、N=2 42.5、
 N=4 82.0 tok/s 聚合、判分 16/16。
+
+## 并发根因窗口 chain62：空手而归，但错在探针形状（教训值得写下来）
+
+`chain62`（`:8096`，cap OFF + SEG/CGDR/DIFF/QSA 探针挂载）跑了
+`120K` 顺序对照、`120K‖120K` ×2、`44K‖44K`：**8/8 全 PASS**、canary 全对、本轮日志
+0 条 aicore。回头看 chain56 的 A/B 表就知道原因：**`120K‖120K` 在 cap=0 那一侧本来就 PASS**，
+cap=0 真出错的行是 `200K‖44K`（200K fail）、`3×120K`（x0 fail）和判分 16/16→15/16。
+⇒ **做故障复现窗口时，形状必须复刻"已知会失败的那一行"，不能自己另挑看起来更对称的形状。**
+
+顺带修掉两个探针缺陷（都会让窗口"看起来全绿"）：
+
+1. `SEG` 默认预算 300 行/worker，被顺序对照阶段前 ~20K token 吃光 ⇒ 并发阶段一行没打
+   （`SEG=2400` 全是 `npre=1`）。现在 `npre>=2` 的步用独立 tag `SEG2` + 独立预算
+   `Q4_SEG2_BUDGET`，另加零 readback 的 `SEGHIST` 直方图（`Q4_SEG_HIST_EVERY`）。
+2. `DIFF outside_own` 把 421/3299 条 **MTP 解码行**误报成"外来行"：MTP on 时解码请求的
+   state 行在 `spec_state_indices_tensor`，不在 `non_spec_state_indices_tensor`。
+   ownership 现在取两者并集。⇒ chain62 那批 DIFF 行不构成串线证据，GDN scatter 通道仍未证实。
+
+一个值得单独记的观测：chain62 的 2,400 条 SEG **全都是 `npre=1`**，而两条 120K 各自耗时
+恰好是顺序时间的 2 倍。这两件事合起来说明：**并发请求可能只是在"交替地各占一个单-prefill 步"，
+而不是同步进步**。如果 `SEGHIST` 在下一轮证实这点，那"每步最多一个 prefill"这个 cap 的语义
+就要重新表述：它真正拦的是"两条 prompt 同时在 running 集里"，而不是"两步合并"。
+
+## chain63：并发串线**复现成功并定量**，同时证明"同步进步"确实存在
+
+`chain63`（`:8097`，cap OFF，`mounts205fiaseg.txt` = 定版挂载 + GDN/QSA/FIA/dispatch 四组探针）：
+
+| 形状 | 结果 |
+|---|---|
+| `203,114` 顺序对照 | **PASS**（256.8 s） |
+| `200K‖44K` 抽 1 | 44K PASS(83.2s)；**200K FAIL**(305.4s) |
+| `200K‖44K` 抽 2 | 两条都 PASS(305.7 / 85.5s) |
+| `3×120K` 抽 1 | x0 PASS(180.0s)、**x1 FAIL**(325.9s)、x2 PASS(427.0s) |
+| `3×120K` 抽 2 | y1 PASS(180.0s)、**y0 FAIL**(323.3s)、y2 PASS(426.7s) |
+
+⇒ **并发 9 条错 3 条、顺序 0 条错**；而且失败总是**完成顺序第二**的那条 —— 这个非对称性
+是目前最强的线索（"两条 prefill 互相影响"是对称的，解释不了为什么只有第二个输）。
+全程无崩溃标记（`markers=0`），错误是"答得像但答案错"。
+
+- **`SEGHIST`（零同步直方图）一锤定音**：`hist=[((0,0),120), ((1,0),21625), ((2,0),180)]`
+  ⇒ 确有 `num_prefills=2` 的步（180 个层调用处、对应 1,440 条 `SEG2`），且这些步
+  `num_actual_tokens` 恒=2048：两条 prefill **瓜分同一个 MBT 预算**（样本 `seglens=[339,1709]`）。
+  上一轮"两条 120K 各耗时 2× ⇒ 也许只是交替单-prefill 步"的猜想被否掉。
+- **GDN 调用点在这 1,440 步里干净**：`non_spec_state_indices_tensor` 恒 2 行且互不相同
+  （无 pad/无重复/无 0）、无零长段、`ntok == Σseglens`、池差分 **0 条 foreign 行**
+  （chain62 那 421 条"外来行"确认是 MTP 解码行，属误报）。
+- 探针挂载本身没问题：`q4mountcheck.sh` 用 `docker run --rm --entrypoint bash` 直接
+  `wc -c`/`grep -c _Q4_` 证明容器里看到的就是探针副本 —— 于是 QSA 三处零输出只能解释为
+  **代码路径不存在**，进而发现"定版不走 QSA"这条大事实（见上节）。
+
+方法学小结：一个窗口的价值不在"跑没跑绿"，而在**能不能排除整条假设**。chain62 因选错形状
+只花时间；chain63 一次窗口同时做到"复现 + 定量 + 排除 GDN + 排除 QSA 全族"。
+
+## chain64：把嫌疑犯拉进窗口做 A/B，结果**修了没用**（rank-2 证伪，rank-1 仍未定罪）
+
+两行都 cap OFF、同一几何（BLOCKS=2600），第一次挂载 `_310p/attention/attention_v1.py`：
+
+| 行 | 挂载内容 | 并发 5 抽 / 9 抽结果 |
+|---|---|---|
+| A | 探针副本 | `200K‖44K`：**200K FAIL**(291.1s)；`3×120K`：**x1 FAIL**(406.0s)，x0/x2 PASS |
+| B | 修复+探针（`Q4_PREF_ROUTEMIX=1`：多行 PrefillNoCache 步改走 chunked-prefill 路径） | 顺序对照 PASS；`200K‖44K`：**200K 仍 FAIL**(291.7s)；`3×120K` ×2 **全 PASS** |
+
+不修 5/14 失败（36%）、修了 1/9（11%），**Fisher 精确检验 p≈0.23 ⇒ 差别不显著**；
+而 `200K‖44K` 这一形状在两行里都失败 ⇒ 这条修复不对症。
+
+探针顺手给出两条硬事实：
+- **`PREF`（PrefillNoCache 路径）2,112 行全部 `nreqs=1`** ⇒ 本部署不存在"多条请求同一步首块"
+  的情形（MBT=2048 下一次只放一条新 prefill），所以"平铺三角 + padding 甩最后一行"
+  这条嫌疑**没有触发条件**，出局；同时没有任何 `delta≠0` 或 `agree=MISMATCH` 行。
+- 两-prefill 步确实存在且走 `ChunkedPrefill`（`qsl=[0,339,2048] qlens=[339,1709] ctx=[339,44717]
+  mask=(2048,2048)`），且**同一张步级 mask 跨步复用**（`maskreuse>=2` 共 1,400 / 2,192 行）；
+  但这组字段读的是形状与一致性，**没有读 mask 内容**，所以还不能定罪 rank-1。
+  要定罪需要 mask 内容级探针：按行取"允许列的前沿"，与按段因果应有的前沿对比。
+
+⇒ 并发正确性目前仍由**调度器 cap=1**（语义隔离）保证；根因未结，但已经系统性排除：
+QSA/FIA/GBSA 全族（不在执行路径）、GDN 调用点几何与状态行（实测干净）、
+PrefillNoCache 平铺三角（无触发条件）。
+
+## chain65：把"批式 vs 逐段"直接做数值对照 —— **rank-1 否证**，同时暴露一个方法学陷阱
+
+行 A 挂 XCHECK 探针：对 `npre>=2` 的 `ChunkedPrefill` 步，先按正常方式批式调用，
+再**逐段**用同样的算子单独调用（结果写进 scratch，不参与模型），然后比对。
+结果：`seg=0` 64 条 + `seg=1` 64 条，**worst `maxdiff=0.0`、`meandiff=0.0`、`repmax=0.0`**
+⇒ 把两条 prefill 塞进同一次算子调用与逐段调用**逐位相同**，
+"步级平铺 mask 破坏第二段因果"这条嫌疑**被直接否证**。
+
+但这一行同时 **0/9 失败**（历史同形状 5/15 失败），而行 B（`Q4_PREF2_PERSEG=1`，把多段步真的改成逐段调用）
+也 0/10 失败。既然逐段调用数值上不变，PERSEG 就不可能是"修复"，
+最合理解释是**探针里额外的算子调用改变了故障发生率**（Heisenbug）。
+
+⇒ 结论要保守：本轮只买到一条硬否证（注意力算子的批处理无害），
+以及一条纪律：**修复 A/B 必须配一行"无额外算子调用"的 control**，
+否则会把"探针掩盖 bug"误读成"bug 已修复"。
+
+下一步只测最后一个没测过的别名通道：**两条请求的块表行是否有交集**，以及
+`Q4_MAMBA_ROWS=off` 下状态行号（= `block_table[req,0]`）**是否在不同步里被两条请求先后使用**
+—— 后者会直接让两条请求的 GDN 递归状态互相覆写：静默、不崩，且只伤害"仍在 prefill 的那条"。

@@ -83,3 +83,29 @@ MTP `num_speculative_tokens=1`、`--no-enable-prefix-caching`。
   但每片只允许一个进程 ⇒ 任何 A/B 都要停机窗口。
 - 同 NUMA 选卡对 TP4 有明显收益（在同代 310P 机型上 all_reduce 14.67 ms → 11.96 ms，
   N=1 +55%，N=2 +90%）；TP8 下没有这个自由度。
+
+## 把"单流 ≥65 tok/s 为什么在 310P3 上做不到"算成一条可核对的式子
+
+实测（`:8019` 定版）：**N=1 = 30.6–31.4 tok/s**；设备端普查给出
+**每步 54 ms、每步 12,900 个 op、平均 4.2 µs/op**（派发开销主导，字节量只有 0.24 GB/步 ≈ 4.4 GB/s，
+远低于标定有效带宽 84 GB/s）。于是：
+
+```
+18.5 步/s × 1.66 token/步(MTP n=1 实测接受长度) ≈ 30.8 tok/s     ← 与实测吻合
+```
+
+要 65 tok/s，只有三条路，且每条都能量化：
+
+1. **接受长度不变 ⇒ 每步必须 25.5 ms ⇒ 每步 op 数 12,900 → ≈6,070（砍一半）**。
+   4.2 µs/op 是 310P3 的 aicore 定长派发成本，不可调；能调的只有 op 个数
+   ⇒ 需要自研 AscendC 融合大核（40 层 × ~320 op 级别的重构），不是补丁能到的量级。
+2. **加深 MTP 也补不齐**：n=2 / n=3 实测接受长度只有 **2.25 / 2.33**（不是线性），
+   对应仍需 35.8 ms/步（op 数砍 1/3）；而且 n≥2 时长上下文 prefill **−42%**，
+   与"上下文 ≥200K"这条验收直接冲突 ⇒ 已判死。
+3. **换硬件档**：910B4 实测 fp16 matmul 247 TFLOPS/卡（310P3 的 bf16 mm 只有 184 GFLOP/s 量级
+   的报废水平），派发与算力都高一个档；这是最省工程量的路。
+
+已经试过并证伪的 cheap lever（都不要再碰）：EP8、prefill-in-graph、aclnn 融合 HC、
+砍 HC 字节、int64 集合模拟、加宽 `cudagraph_capture_sizes`、`enable_npugraph_ex`、
+`--async-scheduling`、spec n≥2、TP8→TP4（W8A8 下 PLE/权重放不下）、
+`chunk_size=32`（炸 aicore 507015）、砍 aten 换 prefill（−8~11k op/步 换不到时间）。

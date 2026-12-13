@@ -15,6 +15,13 @@
 
 ## 镜像内缺什么
 
+- **也带着意外的"多"**：`vllm-ascend` 的 `csrc/` 里有
+  `csrc/moe/chunk_gated_delta_rule_fwd_h_vllm/` 与 `csrc/moe/chunk_fwd_o_vllm/` —— GDN
+  分块前向那两个 **AscendC 核的完整源码**（`op_host/*_tiling.cpp`、`op_kernel/*.cpp`、
+  `tiling_base/*.h`、`op_api/aclnn_*.cpp`）。所以 310P 上"闭源核"的 tiling/索引逻辑其实
+  **可以静态读**：把目录 `tar` 出来（≤1 MB）就能离线分析，不必只靠插桩猜。
+  查混合模型在 310P 上的数值/越界问题，先去看这两个目录。
+
 - `quay.io/ascend/vllm-ascend:v0.32.0rc1-310p` 里**没有 triton、没有 aiter**。于是上游
   `kernel[(grid,)]` 这种写法在 import 阶段就是 `TypeError: 'function' object is not
   subscriptable`。凡是走 Triton 的分支必须自己写成 torch 版（本仓库 `tools/` 里几个就是这么来的）。
