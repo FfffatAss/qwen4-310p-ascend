@@ -46,6 +46,44 @@
 - `torch_npu.profiler` / `msprof` 在这条栈上拿不到设备端 ms（mode 1/2/4 都试过）。
   设备端时间轴最后是靠"每步 op 数 × 单 op 派发成本"标定出来的。
 
+## 自编 AscendC 算子：闸门可以**不占窗口**测
+
+关键操作事实：**编译是 CPU-only 的**，不需要 `--privileged`、不需要任何 chip，
+所以可以在定版服务照常跑的时候反复试编译 —— class-C 的迭代成本比"每个想法一次停机"低一个数量级。
+
+```bash
+docker run --rm -v /home/user/qwen4-port:/work --entrypoint bash \
+  quay.io/ascend/vllm-ascend:v0.32.0rc1-310p -c "cd /work && bash q4fuseB_minikernel/build.sh {probe|tiling|kernel}"
+```
+
+实测（2026-12-14，`q4mcprobe{,2,3,4,5}.out`）：
+
+- **bisheng 在**，而且六个根都有：`…/cann-9.2.1/tools/bisheng_compiler/bin/bisheng`、
+  `…/cann-9.2.1/aarch64-linux/bin/bisheng`、`…/cann/toolkit/tools/{bisheng,ccec}_compiler/bin/*`、
+  `…/cann/tools/ccec_compiler/bin/*`；`bishengir-compile 2.0.0`、`ccec` 也在；clang 15.0.5（2026-10-23 构建）。
+  此前判"bisheng ABSENT"用的是 `importlib.util.find_spec("bisheng")` —— **对可执行文件毫无意义**，别再犯。
+- **flag 不是 `--soc=`**：`bisheng -x cce --soc=Ascend310P3` 直接
+  `error: unsupported option '--soc=Ascend310P3'`。`--help` 里是
+  **`--npu-arch=<value>` 与 `--npu-soc=<value>` 两个**；`--npu-arch=ascend310p|Ascend310P3|…` 全部
+  `Unsupported NPU architecture or soc`。⇒ 310P3 的名字大概率走 `--npu-soc=`（正在逐一试拼写）。
+- **host tiling `.so` 已经能编出来**（`g++ -std=c++17` 直接吃 CANN 9.2.1 头文件）。
+  唯一障碍是枚举名：**tiling TU 里 `ge::DT_BFLOAT16` 不存在**（include 树别处同时能 grep 到
+  `DT_BF16` 与 `DT_BFLOAT16` 两个串，但 tiling 那套头只认 `DT_FLOAT16`）⇒ 本部署 fp16 到底，闸门改成 float16-only。
+- **tikcpp 不在 bisheng 旁边**：头在 `…/cann/arm64-linux/tikcpp/tikcfw/kernel_operator.h`、
+  `…/cann/arm64-linux/ascendc/include/basic_api/kernel_operator.h`、`…/cann/asc/include/kernel_operator.h`。
+  注意软链下面是 **`arm64-linux`**（不是 `aarch64-linux`）。镜像自带的 JIT 路径
+  （`custom_transformer_impl/dynamic/causal_conv1d_v310.py:194-203`）用
+  `tikcpp = realpath(bisheng_path/../../tikcpp)`、`-I tikcpp/../../include` —— 照抄前先确认这两个式子在 9.2.1 上真的落到上面这些目录。
+- **arch 选 arch22 不选 arch20**：310P OPP 包里只有 `…/ascendc/<op>/arch22/`，
+  `arch20/compat_310p.h` 被 `__CCE_AICORE__ == 200` 挡住（`chunk_fwd_o_vllm.cpp:19-23`）⇒ 别 include 它。
+- 官方编译行（镜像自带 gen 脚本里记录的）：
+  `opc --main_func=<fn> --input_param=<json> --soc_version=Ascend310P3 --impl_mode=high_performance,optional --simplified_key_mode=0 --op_mode=dynamic`
+  —— `opc` 才有 `--soc_version=`，bisheng 没有。先试 `opc`，bisheng 只当它内部的编译器。
+- **自定义算子怎么被加载**：`bootstrap_custom_op_env()`（`vllm_ascend/utils.py:452-461`，被
+  `platform.py:141,370`、`utils.py:565` 调用）把 `…/vllm_ascend/_cann_ops_custom/vendors/custom_transformer`
+  前置进 `ASCEND_CUSTOM_OPP_PATH`；`torch.ops._C_ascend` 则是预编译 `vllm_ascend_C…so`，**两条独立的路**。
+  ⇒ 新核要自己带 `TORCH_LIBRARY_FRAGMENT` 的 `.so` 并 `torch.ops.load_library`，蹭不到现成命名空间。
+
 ## 常见坑（操作层）
 
 - 通过 ssh 一行命令里出现字面量 `pkill xxx`/`pgrep xxx` 会**把自己杀掉**（第三次才学会）：
